@@ -138,7 +138,7 @@ jobs:
           curl -fL --retry 3 \
             https://github.com/ip7z/7zip/releases/download/26.06/7z2606-linux-x64.tar.xz \
             -o 7zip-linux.tar.xz
-          echo "2b539cf067b2ad48e1baa881b8a73542d1222a0ffde9dc5f2922ea62" >/dev/null
+          echo "2b539cf067b2ad48e1baa5093dbaa8818b73542d1222a0ffde9dc5f2922ea62e  7zip-linux.tar.xz" | sha256sum -c -
           tar -xJf 7zip-linux.tar.xz 7zz
           chmod +x ./7zz
 
