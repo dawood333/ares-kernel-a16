@@ -47,10 +47,31 @@ def fix_usermode_sched_signal(root):
     return f'fix  {rel} (+#include <linux/sched/signal.h>)'
 
 
+def fix_kvm_task_pid_member(root):
+    # This MTK 4.14 tree uses task_struct->thread_pid and task_pid().
+    # The KVM source still references the removed task_struct->pids array.
+    rel = 'virt/kvm/kvm_main.c'
+    p = os.path.join(root, rel)
+    if not os.path.exists(p):
+        return f'skip {rel} (not in tree)'
+    t = read(p)
+    old = 'current->pids[PIDTYPE_PID].pid'
+    if old not in t:
+        if 'task_pid(current)' in t:
+            return f'ok   {rel} (task_pid() already used)'
+        return f'skip {rel} (legacy pids member not present)'
+    t = t.replace(old, 'task_pid(current)')
+    write(p, t)
+    return f'fix  {rel} (replace removed current->pids member with task_pid())'
+
+
 def main():
     root = sys.argv[1] if len(sys.argv) > 1 else '.'
     print(f'=== tree_fixups on {root} ===')
-    results = [fix_usermode_sched_signal(root)]
+    results = [
+        fix_usermode_sched_signal(root),
+        fix_kvm_task_pid_member(root),
+    ]
     for r in results:
         print('   ' + r)
     bad = [r for r in results if r.startswith('!!')]
