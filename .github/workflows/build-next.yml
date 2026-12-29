@@ -1,0 +1,216 @@
+name: Build ares (KernelSU-Next)
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: '源码分支'
+        required: true
+        default: 'ares-next'
+      ksu_ref:
+        description: 'KernelSU-Next legacy tag'
+        required: true
+        default: 'v3.4.0-legacy'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    env:
+      CCACHE_DIR: /home/runner/.ccache
+      CCACHE_MAXSIZE: 8G
+      CCACHE_NOHASHDIR: "true"
+      SOURCE_REF: ${{ inputs.source_ref || 'ares-next' }}
+      KSU_REF: ${{ inputs.ksu_ref || 'v3.4.0-legacy' }}
+
+    steps:
+      - name: 腾出磁盘空间
+        uses: easimon/maximize-build-space@master
+        with:
+          root-reserve-mb: 8192
+          temp-reserve-mb: 2048
+          remove-dotnet: 'true'
+          remove-android: 'true'
+          remove-haskell: 'true'
+          remove-codeql: 'true'
+
+      - name: 安装依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y p7zip-full ccache git curl wget python3 zip bc bison flex build-essential libssl-dev libelf-dev dwarves
+
+      - name: 恢复 ccache
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/.ccache
+          key: ccache-ksunext-${{ github.run_number }}
+          restore-keys: |
+            ccache-ksunext-
+
+      - name: 拉内核源码
+        uses: actions/checkout@v4
+        with:
+          repository: dawood333/kernel_xiaomi_mt6893-dev
+          ref: ${{ env.SOURCE_REF }}
+          path: kernel
+          fetch-depth: 1
+
+      - name: 工具链 (Mandi-Sa LLVM 23)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p toolchain
+          cd toolchain
+
+          ARCHIVE="llvm23.0.0-binutils2.45.1_amd64-kernel-arm_static-20260224.7z"
+          URL="https://github.com/Mandi-Sa/clang/releases/download/amd64-kernel-arm_static-23/$ARCHIVE"
+
+          # Use the official current 7-Zip CLI; the old p7zip 16.x rejects
+          # valid chained symlinks such as clang++ -> clang.
+          curl -fL --retry 3 "$URL" -o "$ARCHIVE"
+          curl -fL --retry 3 \
+            https://github.com/ip7z/7zip/releases/download/26.06/7z2606-linux-x64.tar.xz \
+            -o 7zip-linux.tar.xz
+          echo "2b539cf067b2ad48e1baa5093dbaa8818b73542d1222a0ffde9dc5f2922ea62e  7zip-linux.tar.xz" | sha256sum -c -
+          tar -xJf 7zip-linux.tar.xz 7zz
+          chmod +x ./7zz
+
+          # -snld20 permits the archive's intended symbolic-link layout.
+          ./7zz x -y -bso0 -bsp0 -snld20 "$ARCHIVE"
+
+          test -x bin/clang
+          test -x bin/ld.lld
+          CLANG_REAL="$(readlink -f bin/clang)"
+          case "$CLANG_REAL" in
+            "$PWD"/bin/*) ;;
+            *) echo "clang resolves outside toolchain: $CLANG_REAL"; exit 1 ;;
+          esac
+
+          ./bin/clang --version
+          ./bin/ld.lld --version
+          for tool in clang clang++ clang-cl clang-cpp ld.lld; do
+            test -x "bin/$tool" || { echo "Missing executable: bin/$tool"; exit 1; }
+            resolved="$(readlink -f "bin/$tool")"
+            case "$resolved" in
+              "$PWD"/bin/*) ;;
+              *) echo "Invalid toolchain link: bin/$tool -> $resolved"; exit 1 ;;
+            esac
+          done
+
+          echo "$PWD/bin" >> "$GITHUB_PATH"
+          rm -f "$ARCHIVE" 7zip-linux.tar.xz
+
+      - name: 内核信息
+        working-directory: kernel
+        run: echo "SRC_HEAD=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+
+      - name: KernelSU-Next
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          grep -q 'mediatek/ares' arch/arm64/configs/ares_defconfig || { echo "ares_defconfig is not for ares"; exit 1; }
+          curl -fLSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/$KSU_REF/kernel/setup.sh" | bash -s "$KSU_REF"
+          # setup.sh falls back to the default branch if checkout fails
+          test "$(git -C KernelSU-Next rev-parse HEAD)" = "$(git -C KernelSU-Next rev-parse "$KSU_REF^{commit}")"
+          # v3.4.0-legacy passes a timespec64 to the old timespec helper on < 4.19
+          sed -i 's/get_monotonic_boottime(&ts)/ktime_get_boottime_ts64(\&ts)/' KernelSU-Next/kernel/sulog/event.c
+          printf '\nCONFIG_KSU=y\nCONFIG_KSU_MANUAL_HOOK=y\n' >> arch/arm64/configs/ares_defconfig
+
+      - name: 编译内核
+        working-directory: kernel
+        run: |
+          set -o pipefail
+          mkdir -p "$GITHUB_WORKSPACE/artifacts"
+          export KBUILD_BUILD_TIMESTAMP="$(date)"
+          export KBUILD_BUILD_USER=YangXin2026
+          export KBUILD_BUILD_HOST=ares-build
+          export PATH=/usr/lib/ccache:$PATH
+
+          make -j"$(nproc --all)" O=out ARCH=arm64 LLVM=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            CC=clang LD=ld.lld KCFLAGS+=-O2 \
+            ares_defconfig all 2>&1 \
+            | tee "$GITHUB_WORKSPACE/artifacts/build.log" | tail -80 || {
+              grep -nE -A3 'error:|\*\*\*' "$GITHUB_WORKSPACE/artifacts/build.log" | head -80
+              exit 1
+            }
+
+          test -f out/arch/arm64/boot/Image
+          echo "KERNELRELEASE=$(cat out/include/config/kernel.release)" >> "$GITHUB_ENV"
+          grep -q "^CONFIG_KSU_MANUAL_HOOK=y" out/.config
+          cp out/.config "$GITHUB_WORKSPACE/artifacts/config-effective"
+
+      - name: 打包产物
+        working-directory: kernel
+        run: |
+          set -e
+          A="$GITHUB_WORKSPACE/artifacts"
+          mkdir -p "$A"
+
+          cp out/arch/arm64/boot/Image "$A/Image"
+
+          if [ -f out/arch/arm64/boot/Image.gz ]; then
+            cp out/arch/arm64/boot/Image.gz "$A/Image.gz"
+          else
+            gzip -9 -c out/arch/arm64/boot/Image > "$A/Image.gz"
+          fi
+
+          if [ -f out/arch/arm64/boot/Image.gz-dtb ]; then
+            cp out/arch/arm64/boot/Image.gz-dtb "$A/"
+          fi
+
+          for f in \
+            out/arch/arm64/boot/dts/mediatek/dtb.img \
+            out/arch/arm64/boot/dts/mediatek/ares.dtb \
+            out/arch/arm64/boot/dts/mediatek/mt6893.dtb; do
+            [ -f "$f" ] && cp "$f" "$A/" || true
+          done
+
+          cp out/arch/arm64/boot/System.map "$A/" 2>/dev/null || true
+          cp out/.config "$A/config" 2>/dev/null || true
+
+          (cd "$A" && sha256sum * > SHA256SUMS.txt)
+
+      - name: 打包 AnyKernel3
+        run: |
+          set -e
+          cd "$GITHUB_WORKSPACE"
+          git clone --depth 1 https://github.com/osm0sis/AnyKernel3 ak3
+          cd ak3
+          rm -rf .git README.md .github
+
+          if [ -f "$GITHUB_WORKSPACE/artifacts/Image.gz-dtb" ]; then
+            cp "$GITHUB_WORKSPACE/artifacts/Image.gz-dtb" ./Image.gz-dtb
+          else
+            cp "$GITHUB_WORKSPACE/artifacts/Image.gz" ./Image.gz
+          fi
+
+          cat > anykernel.sh <<'EOF'
+          kernel.string=YangXin2026 ares kernel KSU-Next
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=ares
+          device.name2=aresin
+          device.name3=M2012K10C
+          supported.versions=12 - 16
+          supported.patchlevels=
+          BLOCK=boot
+          IS_SLOT_DEVICE=1
+          EOF
+
+          zip -r9 "$GITHUB_WORKSPACE/artifacts/ak3-ares-${KERNELRELEASE}.zip" . -x '*.git*'
+
+      - name: 上传产物
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ares-ksunext-run${{ github.run_number }}
+          path: artifacts/*
+          if-no-files-found: warn
