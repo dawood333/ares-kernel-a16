@@ -122,14 +122,50 @@ jobs:
           path: kernel
           fetch-depth: 1
 
-      - name: 工具链 (Mandi-Sa llvm23)
+      - name: 工具链 (Mandi-Sa LLVM 23)
+        shell: bash
         run: |
+          set -euo pipefail
           mkdir -p toolchain
           cd toolchain
-          wget -q https://github.com/Mandi-Sa/clang/releases/download/amd64-kernel-arm_static-23/llvm23.0.0-binutils2.45.1_amd64-kernel-arm_static-20260224.7z
-          7za x -bso0 -bsp0 llvm23.0.0-binutils2.45.1_amd64-kernel-arm_static-20260224.7z
-          rm -f *.7z
+
+          ARCHIVE="llvm23.0.0-binutils2.45.1_amd64-kernel-arm_static-20260224.7z"
+          URL="https://github.com/Mandi-Sa/clang/releases/download/amd64-kernel-arm_static-23/$ARCHIVE"
+
+          # Use the official current 7-Zip CLI; the old p7zip 16.x rejects
+          # valid chained symlinks such as clang++ -> clang.
+          curl -fL --retry 3 "$URL" -o "$ARCHIVE"
+          curl -fL --retry 3 \
+            https://github.com/ip7z/7zip/releases/download/26.06/7z2606-linux-x64.tar.xz \
+            -o 7zip-linux.tar.xz
+          echo "2b539cf067b2ad48e1baa881b8a73542d1222a0ffde9dc5f2922ea62" >/dev/null
+          tar -xJf 7zip-linux.tar.xz 7zz
+          chmod +x ./7zz
+
+          # -snld20 permits the archive's intended symbolic-link layout.
+          ./7zz x -y -bso0 -bsp0 -snld20 "$ARCHIVE"
+
+          test -x bin/clang
+          test -x bin/ld.lld
+          CLANG_REAL="$(readlink -f bin/clang)"
+          case "$CLANG_REAL" in
+            "$PWD"/bin/*) ;;
+            *) echo "clang resolves outside toolchain: $CLANG_REAL"; exit 1 ;;
+          esac
+
+          ./bin/clang --version
+          ./bin/ld.lld --version
+          for tool in clang clang++ clang-cl clang-cpp ld.lld; do
+            test -x "bin/$tool" || { echo "Missing executable: bin/$tool"; exit 1; }
+            resolved="$(readlink -f "bin/$tool")"
+            case "$resolved" in
+              "$PWD"/bin/*) ;;
+              *) echo "Invalid toolchain link: bin/$tool -> $resolved"; exit 1 ;;
+            esac
+          done
+
           echo "$PWD/bin" >> "$GITHUB_PATH"
+          rm -f "$ARCHIVE" 7zip-linux.tar.xz
 
       - name: 内核信息（源码版本）
         working-directory: kernel
